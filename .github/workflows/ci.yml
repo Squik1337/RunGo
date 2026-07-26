@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+          cache: false
+      - name: gofmt
+        run: test -z "$(gofmt -l ./cmd ./internal)"
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test ./... -race -cover
+      - name: go build
+        run: go build ./...
+
+  migrations:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: rungo
+          POSTGRES_PASSWORD: rungo
+          POSTGRES_DB: rungo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rungo -d rungo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Применить и откатить миграции
+        env:
+          PGPASSWORD: rungo
+        run: |
+          set -e
+          for f in backend/migrations/*.up.sql; do
+            echo "применяю $f"
+            psql -h localhost -U rungo -d rungo -v ON_ERROR_STOP=1 -f "$f"
+          done
+          for f in $(ls -r backend/migrations/*.down.sql); do
+            echo "откатываю $f"
+            psql -h localhost -U rungo -d rungo -v ON_ERROR_STOP=1 -f "$f"
+          done
