@@ -1,0 +1,1309 @@
+openapi: 3.0.3
+info:
+  title: RunGo API
+  version: 1.0.0
+  description: |
+    REST API игрового бегового приложения RunGo: трекинг пробежек, захват
+    территорий, дуэли, кланы, лента, ивенты, устройства и монетизация.
+
+    Аутентификация — Bearer JWT (access-токен, 15 минут). Обновление —
+    `POST /v1/auth/refresh`. Клиенты Telegram Mini App авторизуются через
+    `POST /v1/auth/telegram` с `initData`.
+
+    ## Ошибки
+
+    Все ошибки возвращаются единым форматом `Error` (`code`, `message`,
+    `details`). Общие для всех операций коды: `401` (истёк или отсутствует
+    токен), `403` (нет прав), `429` (превышен rate limit), `500` (внутренняя
+    ошибка) — они не дублируются в описании каждой операции.
+
+    Все геоданные — WGS84 (SRID 4326), площади — в м², дистанции — в метрах,
+    время — ISO 8601 UTC.
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+servers:
+  - url: https://api.rungo.app
+    description: Production
+  - url: https://staging-api.rungo.app
+    description: Staging
+  - url: http://localhost:8080
+    description: Local
+
+tags:
+  - name: auth
+    description: Регистрация, вход, OAuth2 и Telegram-авторизация
+  - name: users
+    description: Профили, настройки, рейтинг, GDPR-экспорт и удаление
+  - name: runs
+    description: Сессии пробежек, загрузка GPS-точек, импорт FIT/GPX/TCX
+  - name: territories
+    description: Захваченные территории и история перезахватов
+  - name: duels
+    description: Дуэли на 1 км и 5 км
+  - name: clans
+    description: Кланы, состав и клановый чат
+  - name: social
+    description: Лента активности, посты, лайки, комментарии
+  - name: events
+    description: Еженедельные ивенты и челленджи
+  - name: devices
+    description: Носимые устройства (BLE, ANT+, импорт файлов)
+  - name: billing
+    description: Pro-подписка, покупки и магазин
+
+security:
+  - bearerAuth: []
+
+paths:
+  /v1/auth/register:
+    post:
+      operationId: register
+      tags: [auth]
+      summary: Регистрация по email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password, username]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password, minLength: 8 }
+                username: { type: string, minLength: 3, maxLength: 32 }
+      responses:
+        '201':
+          description: Пользователь создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/auth/login:
+    post:
+      operationId: login
+      tags: [auth]
+      summary: Вход по email и паролю
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/auth/oauth/{provider}:
+    post:
+      operationId: oauthLogin
+      tags: [auth]
+      summary: Вход через OAuth2-провайдера
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema: { type: string, enum: [google, apple] }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id_token]
+              properties:
+                id_token: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/auth/telegram:
+    post:
+      operationId: telegramLogin
+      tags: [auth]
+      summary: Авторизация Telegram Mini App через initData
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [init_data]
+              properties:
+                init_data:
+                  type: string
+                  description: Строка `Telegram.WebApp.initData`, проверяется HMAC-SHA256
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/auth/refresh:
+    post:
+      operationId: refreshTokens
+      tags: [auth]
+      summary: Обновление пары токенов
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token: { type: string }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuthTokens' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /v1/auth/logout:
+    post:
+      operationId: logout
+      tags: [auth]
+      summary: Отзыв refresh-токена
+      responses:
+        '204': { description: Выполнено }
+
+  /v1/me:
+    get:
+      operationId: getMe
+      tags: [users]
+      summary: Профиль текущего пользователя
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserProfile' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      operationId: updateMe
+      tags: [users]
+      summary: Обновление профиля и настроек
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UserProfileUpdate' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserProfile' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      operationId: deleteMe
+      tags: [users]
+      summary: Удаление аккаунта и всех данных (GDPR / 152-ФЗ)
+      responses:
+        '204': { description: Аккаунт удалён }
+
+  /v1/me/export:
+    get:
+      operationId: exportMyData
+      tags: [users]
+      summary: Экспорт всех данных пользователя
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, gpx], default: json }
+      responses:
+        '202':
+          description: Экспорт поставлен в очередь, ссылка придёт в уведомлении
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string, format: uuid }
+
+  /v1/users/{userId}:
+    get:
+      operationId: getUser
+      tags: [users]
+      summary: Публичный профиль пользователя
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicUser' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/leaderboard:
+    get:
+      operationId: getLeaderboard
+      tags: [users]
+      summary: Рейтинг игроков
+      parameters:
+        - name: scope
+          in: query
+          schema: { type: string, enum: [global, clan, friends, city], default: global }
+        - name: clan_id
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/LeaderboardEntry' }
+
+  /v1/runs:
+    get:
+      operationId: listRuns
+      tags: [runs]
+      summary: История пробежек
+      parameters:
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Run' }
+    post:
+      operationId: createRun
+      tags: [runs]
+      summary: Создать сессию пробежки
+      description: |
+        Идемпотентно по `client_run_id`: повторный вызов с тем же значением
+        возвращает существующую пробежку (важно для офлайн-синхронизации).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_run_id, started_at]
+              properties:
+                client_run_id: { type: string, format: uuid }
+                started_at: { type: string, format: date-time }
+                source:
+                  type: string
+                  enum: [app_android, app_ios, pwa, telegram_mini_app]
+                duel_id: { type: string, format: uuid, nullable: true }
+      responses:
+        '201':
+          description: Сессия создана
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Run' }
+        '200':
+          description: Сессия уже существовала
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Run' }
+        '402': { $ref: '#/components/responses/PaymentRequired' }
+
+  /v1/runs/{runId}:
+    get:
+      operationId: getRun
+      tags: [runs]
+      summary: Детали пробежки
+      parameters: [{ $ref: '#/components/parameters/RunId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RunDetails' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteRun
+      tags: [runs]
+      summary: Удалить пробежку
+      parameters: [{ $ref: '#/components/parameters/RunId' }]
+      responses:
+        '204': { description: Удалено }
+
+  /v1/runs/{runId}/points:
+    post:
+      operationId: uploadRunPoints
+      tags: [runs]
+      summary: Загрузить пачку GPS-точек
+      description: |
+        Поддерживается `application/json` и `application/x-protobuf`
+        (схема `proto/run.proto`) для экономии трафика на бюджетных устройствах.
+        Дубликаты по `recorded_at` игнорируются.
+      parameters: [{ $ref: '#/components/parameters/RunId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [points]
+              properties:
+                points:
+                  type: array
+                  maxItems: 5000
+                  items: { $ref: '#/components/schemas/TrackPoint' }
+          application/x-protobuf:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '202':
+          description: Точки приняты
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  accepted: { type: integer }
+                  rejected: { type: integer }
+        '409':
+          description: Пробежка уже завершена
+
+  /v1/runs/{runId}/finish:
+    post:
+      operationId: finishRun
+      tags: [runs]
+      summary: Завершить пробежку и запустить обработку территорий
+      parameters: [{ $ref: '#/components/parameters/RunId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [finished_at]
+              properties:
+                finished_at: { type: string, format: date-time }
+      responses:
+        '202':
+          description: Принято в обработку
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Run' }
+
+  /v1/runs/import:
+    post:
+      operationId: importRunFile
+      tags: [runs, devices]
+      summary: Импорт трека из файла FIT / GPX / TCX
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                device_id: { type: string, format: uuid }
+      responses:
+        '202':
+          description: Файл принят, трек будет создан асинхронно
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  job_id: { type: string, format: uuid }
+        '415':
+          description: Неподдерживаемый формат файла
+
+  /v1/territories:
+    get:
+      operationId: listTerritories
+      tags: [territories]
+      summary: Территории в видимой области карты
+      description: Ответ — FeatureCollection GeoJSON, кешируется в Redis на 60 с.
+      parameters:
+        - name: bbox
+          in: query
+          required: true
+          description: '`minLon,minLat,maxLon,maxLat`'
+          schema: { type: string }
+          example: '37.55,55.70,37.70,55.80'
+        - name: owner_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: zoom
+          in: query
+          schema: { type: integer, minimum: 0, maximum: 20 }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/geo+json:
+              schema: { $ref: '#/components/schemas/TerritoryFeatureCollection' }
+        '400': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/territories/{territoryId}:
+    get:
+      operationId: getTerritory
+      tags: [territories]
+      summary: Территория и история её захватов
+      parameters:
+        - name: territoryId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerritoryDetails' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/duels:
+    get:
+      operationId: listDuels
+      tags: [duels]
+      summary: Список дуэлей пользователя
+      parameters:
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [pending, accepted, running, finished, declined, expired]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Duel' }
+    post:
+      operationId: createDuel
+      tags: [duels]
+      summary: Вызвать бегуна на дуэль
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [opponent_id, distance_m]
+              properties:
+                opponent_id: { type: string, format: uuid }
+                distance_m: { type: integer, enum: [1000, 5000] }
+                stake_territory_id: { type: string, format: uuid, nullable: true }
+      responses:
+        '201':
+          description: Дуэль создана
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Duel' }
+
+  /v1/duels/{duelId}/respond:
+    post:
+      operationId: respondToDuel
+      tags: [duels]
+      summary: Принять или отклонить вызов
+      parameters:
+        - name: duelId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [accept]
+              properties:
+                accept: { type: boolean }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Duel' }
+
+  /v1/clans:
+    get:
+      operationId: listClans
+      tags: [clans]
+      summary: Поиск кланов
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Clan' }
+    post:
+      operationId: createClan
+      tags: [clans]
+      summary: Создать клан
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, tag]
+              properties:
+                name: { type: string, maxLength: 48 }
+                tag: { type: string, minLength: 2, maxLength: 6 }
+                description: { type: string, maxLength: 500 }
+      responses:
+        '201':
+          description: Клан создан
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Clan' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/clans/{clanId}:
+    get:
+      operationId: getClan
+      tags: [clans]
+      summary: Клан с составом и суммарной территорией
+      parameters: [{ $ref: '#/components/parameters/ClanId' }]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClanDetails' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /v1/clans/{clanId}/members:
+    post:
+      operationId: joinClan
+      tags: [clans]
+      summary: Вступить в клан (или подать заявку)
+      parameters: [{ $ref: '#/components/parameters/ClanId' }]
+      responses:
+        '201': { description: Заявка отправлена или вступление выполнено }
+        '409':
+          description: Клан заполнен (лимит 50) или пользователь уже состоит в клане
+    delete:
+      operationId: leaveClan
+      tags: [clans]
+      summary: Покинуть клан
+      parameters: [{ $ref: '#/components/parameters/ClanId' }]
+      responses:
+        '204': { description: Выполнено }
+
+  /v1/clans/{clanId}/messages:
+    get:
+      operationId: listClanMessages
+      tags: [clans]
+      summary: История кланового чата
+      parameters:
+        - $ref: '#/components/parameters/ClanId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/ClanMessage' }
+    post:
+      operationId: sendClanMessage
+      tags: [clans]
+      summary: Отправить сообщение в чат клана
+      parameters: [{ $ref: '#/components/parameters/ClanId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, maxLength: 2000 }
+      responses:
+        '201':
+          description: Отправлено
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClanMessage' }
+
+  /v1/feed:
+    get:
+      operationId: getFeed
+      tags: [social]
+      summary: Лента активности друзей и клана
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Post' }
+
+  /v1/posts:
+    post:
+      operationId: createPost
+      tags: [social]
+      summary: Опубликовать пробежку в ленту
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                run_id: { type: string, format: uuid }
+                body: { type: string, maxLength: 2000 }
+                media_urls:
+                  type: array
+                  items: { type: string, format: uri }
+      responses:
+        '201':
+          description: Опубликовано
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Post' }
+
+  /v1/posts/{postId}/likes:
+    post:
+      operationId: likePost
+      tags: [social]
+      summary: Поставить лайк
+      parameters: [{ $ref: '#/components/parameters/PostId' }]
+      responses:
+        '204': { description: Выполнено }
+    delete:
+      operationId: unlikePost
+      tags: [social]
+      summary: Убрать лайк
+      parameters: [{ $ref: '#/components/parameters/PostId' }]
+      responses:
+        '204': { description: Выполнено }
+
+  /v1/posts/{postId}/comments:
+    get:
+      operationId: listComments
+      tags: [social]
+      summary: Комментарии к посту
+      parameters:
+        - $ref: '#/components/parameters/PostId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/CursorPage'
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: '#/components/schemas/Comment' }
+    post:
+      operationId: createComment
+      tags: [social]
+      summary: Добавить комментарий
+      parameters: [{ $ref: '#/components/parameters/PostId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [body]
+              properties:
+                body: { type: string, maxLength: 1000 }
+      responses:
+        '201':
+          description: Создано
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Comment' }
+
+  /v1/events:
+    get:
+      operationId: listEvents
+      tags: [events]
+      summary: Активные и предстоящие ивенты
+      parameters:
+        - name: state
+          in: query
+          schema: { type: string, enum: [upcoming, active, finished], default: active }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Event' }
+
+  /v1/events/{eventId}/join:
+    post:
+      operationId: joinEvent
+      tags: [events]
+      summary: Присоединиться к ивенту
+      parameters:
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '201': { description: Участие подтверждено }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /v1/devices:
+    get:
+      operationId: listDevices
+      tags: [devices]
+      summary: Подключённые устройства
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Device' }
+    post:
+      operationId: addDevice
+      tags: [devices]
+      summary: Привязать носимое устройство
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [vendor, protocol]
+              properties:
+                vendor:
+                  type: string
+                  enum: [xiaomi, amazfit, huawei, garmin, suunto, generic_ble]
+                model: { type: string }
+                protocol: { type: string, enum: [ble, ant_plus, file_import] }
+                external_id: { type: string }
+      responses:
+        '201':
+          description: Устройство привязано
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Device' }
+
+  /v1/devices/{deviceId}:
+    delete:
+      operationId: removeDevice
+      tags: [devices]
+      summary: Отвязать устройство
+      parameters:
+        - name: deviceId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Выполнено }
+
+  /v1/billing/subscription:
+    get:
+      operationId: getSubscription
+      tags: [billing]
+      summary: Текущая подписка
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+
+  /v1/billing/receipts:
+    post:
+      operationId: validateReceipt
+      tags: [billing]
+      summary: Валидация чека магазина и активация покупки
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [store, receipt]
+              properties:
+                store: { type: string, enum: [google_play, app_store, stripe] }
+                receipt: { type: string }
+      responses:
+        '200':
+          description: Чек подтверждён
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Subscription' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /v1/shop/items:
+    get:
+      operationId: listShopItems
+      tags: [billing]
+      summary: Каталог магазина (скины, бусты)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ShopItem' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    RunId:
+      name: runId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    ClanId:
+      name: clanId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    PostId:
+      name: postId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+    Cursor:
+      name: cursor
+      in: query
+      schema: { type: string }
+
+  responses:
+    Unauthorized:
+      description: Неавторизован
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: Не найдено
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Конфликт состояния
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    ValidationError:
+      description: Ошибка валидации
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PaymentRequired:
+      description: Достигнут лимит бесплатного тарифа (5 захватов в день)
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, example: validation_failed }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: true
+
+    CursorPage:
+      type: object
+      properties:
+        next_cursor: { type: string, nullable: true }
+
+    AuthTokens:
+      type: object
+      required: [access_token, refresh_token, expires_in]
+      properties:
+        access_token: { type: string }
+        refresh_token: { type: string }
+        token_type: { type: string, default: Bearer }
+        expires_in: { type: integer, example: 900 }
+        user: { $ref: '#/components/schemas/UserProfile' }
+
+    PublicUser:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        avatar_url: { type: string, format: uri, nullable: true }
+        rank: { $ref: '#/components/schemas/Rank' }
+        score: { type: number }
+        total_area_m2: { type: number }
+        total_distance_m: { type: number }
+        captures_count: { type: integer }
+        clan: { $ref: '#/components/schemas/ClanRef' }
+
+    UserProfile:
+      allOf:
+        - $ref: '#/components/schemas/PublicUser'
+        - type: object
+          properties:
+            email: { type: string, format: email, nullable: true }
+            telegram_id: { type: integer, format: int64, nullable: true }
+            is_pro: { type: boolean }
+            settings: { $ref: '#/components/schemas/UserSettings' }
+            created_at: { type: string, format: date-time }
+
+    UserProfileUpdate:
+      type: object
+      properties:
+        username: { type: string, minLength: 3, maxLength: 32 }
+        avatar_url: { type: string, format: uri }
+        settings: { $ref: '#/components/schemas/UserSettings' }
+
+    UserSettings:
+      type: object
+      description: Настройки клиента, в том числе для бюджетных устройств
+      properties:
+        power_saving: { type: boolean, default: false }
+        gps_interval_s: { type: number, enum: [1, 2, 5], default: 1 }
+        animations_enabled: { type: boolean, default: true }
+        sync_on_wifi_only: { type: boolean, default: false }
+        simplified_map_tiles: { type: boolean, default: false }
+        locale: { type: string, enum: [ru, en, ko, ja], default: ru }
+        units: { type: string, enum: [metric, imperial], default: metric }
+
+    Rank:
+      type: object
+      properties:
+        level: { type: integer, minimum: 0, maximum: 12 }
+        name:
+          type: string
+          enum:
+            [iron, bronze, silver, gold, platinum, diamond, master, grandmaster,
+             legend, mythic, champion, elite, immortal]
+        progress_pct: { type: number, minimum: 0, maximum: 100 }
+
+    LeaderboardEntry:
+      type: object
+      properties:
+        place: { type: integer }
+        user: { $ref: '#/components/schemas/PublicUser' }
+        score: { type: number }
+
+    Run:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        client_run_id: { type: string, format: uuid }
+        status: { type: string, enum: [active, finished, processing, invalid] }
+        started_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time, nullable: true }
+        distance_m: { type: number }
+        duration_s: { type: integer }
+        avg_pace_s_per_km: { type: number, nullable: true }
+        max_speed_mps: { type: number, nullable: true }
+        elevation_gain_m: { type: number, nullable: true }
+        avg_heart_rate: { type: integer, nullable: true }
+        avg_cadence: { type: integer, nullable: true }
+        captured_area_m2: { type: number }
+        source: { type: string }
+        is_suspicious: { type: boolean }
+
+    RunDetails:
+      allOf:
+        - $ref: '#/components/schemas/Run'
+        - type: object
+          properties:
+            track:
+              type: array
+              description: Упрощённый трек (Ramer–Douglas–Peucker)
+              items: { $ref: '#/components/schemas/TrackPoint' }
+            splits:
+              type: array
+              items:
+                type: object
+                properties:
+                  km: { type: integer }
+                  duration_s: { type: integer }
+                  avg_heart_rate: { type: integer, nullable: true }
+            territories:
+              type: array
+              items: { $ref: '#/components/schemas/Territory' }
+
+    TrackPoint:
+      type: object
+      required: [lat, lon, recorded_at]
+      properties:
+        lat: { type: number, format: double, minimum: -90, maximum: 90 }
+        lon: { type: number, format: double, minimum: -180, maximum: 180 }
+        recorded_at: { type: string, format: date-time }
+        altitude_m: { type: number, nullable: true }
+        accuracy_m: { type: number, nullable: true }
+        speed_mps: { type: number, nullable: true }
+        heart_rate: { type: integer, nullable: true }
+        cadence: { type: integer, nullable: true }
+
+    Territory:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        owner: { $ref: '#/components/schemas/PublicUser' }
+        area_m2: { type: number }
+        captured_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        clan_id: { type: string, format: uuid, nullable: true }
+
+    TerritoryDetails:
+      allOf:
+        - $ref: '#/components/schemas/Territory'
+        - type: object
+          properties:
+            geometry: { $ref: '#/components/schemas/Polygon' }
+            captures:
+              type: array
+              items:
+                type: object
+                properties:
+                  from_user: { $ref: '#/components/schemas/PublicUser' }
+                  to_user: { $ref: '#/components/schemas/PublicUser' }
+                  perimeter_covered_pct: { type: number }
+                  captured_at: { type: string, format: date-time }
+
+    Polygon:
+      type: object
+      description: GeoJSON Polygon (RFC 7946)
+      required: [type, coordinates]
+      properties:
+        type: { type: string, enum: [Polygon] }
+        coordinates:
+          type: array
+          items:
+            type: array
+            items:
+              type: array
+              minItems: 2
+              maxItems: 2
+              items: { type: number }
+
+    TerritoryFeatureCollection:
+      type: object
+      required: [type, features]
+      properties:
+        type: { type: string, enum: [FeatureCollection] }
+        features:
+          type: array
+          items:
+            type: object
+            properties:
+              type: { type: string, enum: [Feature] }
+              geometry: { $ref: '#/components/schemas/Polygon' }
+              properties: { $ref: '#/components/schemas/Territory' }
+
+    Duel:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        challenger: { $ref: '#/components/schemas/PublicUser' }
+        opponent: { $ref: '#/components/schemas/PublicUser' }
+        distance_m: { type: integer }
+        status:
+          type: string
+          enum: [pending, accepted, running, finished, declined, expired]
+        winner_id: { type: string, format: uuid, nullable: true }
+        stake_territory_id: { type: string, format: uuid, nullable: true }
+        created_at: { type: string, format: date-time }
+        finished_at: { type: string, format: date-time, nullable: true }
+
+    ClanRef:
+      type: object
+      nullable: true
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        tag: { type: string }
+
+    Clan:
+      allOf:
+        - $ref: '#/components/schemas/ClanRef'
+        - type: object
+          properties:
+            description: { type: string }
+            members_count: { type: integer }
+            members_limit: { type: integer, example: 50 }
+            total_area_m2: { type: number }
+            created_at: { type: string, format: date-time }
+
+    ClanDetails:
+      allOf:
+        - $ref: '#/components/schemas/Clan'
+        - type: object
+          properties:
+            members:
+              type: array
+              items:
+                type: object
+                properties:
+                  user: { $ref: '#/components/schemas/PublicUser' }
+                  role: { type: string, enum: [owner, officer, member] }
+                  joined_at: { type: string, format: date-time }
+
+    ClanMessage:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        author: { $ref: '#/components/schemas/PublicUser' }
+        body: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Post:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        author: { $ref: '#/components/schemas/PublicUser' }
+        run: { $ref: '#/components/schemas/Run' }
+        body: { type: string, nullable: true }
+        media_urls:
+          type: array
+          items: { type: string, format: uri }
+        likes_count: { type: integer }
+        comments_count: { type: integer }
+        liked_by_me: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    Comment:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        author: { $ref: '#/components/schemas/PublicUser' }
+        body: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Event:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type: { type: string, enum: [district_battle, weekend_marathon, challenge] }
+        title: { type: string }
+        rules:
+          type: object
+          additionalProperties: true
+        starts_at: { type: string, format: date-time }
+        ends_at: { type: string, format: date-time }
+        joined: { type: boolean }
+        participants_count: { type: integer }
+
+    Device:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        vendor: { type: string }
+        model: { type: string, nullable: true }
+        protocol: { type: string, enum: [ble, ant_plus, file_import] }
+        last_sync_at: { type: string, format: date-time, nullable: true }
+
+    Subscription:
+      type: object
+      properties:
+        plan: { type: string, enum: [free, pro_monthly, pro_yearly] }
+        status: { type: string, enum: [active, grace, canceled, expired] }
+        store: { type: string, enum: [google_play, app_store, stripe], nullable: true }
+        current_period_end: { type: string, format: date-time, nullable: true }
+        daily_captures_left: { type: integer, nullable: true }
+
+    ShopItem:
+      type: object
+      properties:
+        sku: { type: string }
+        kind: { type: string, enum: [skin, boost, consumable] }
+        title: { type: string }
+        price: { type: number }
+        currency: { type: string, example: RUB }
+        preview_url: { type: string, format: uri, nullable: true }

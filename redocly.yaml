@@ -1,0 +1,14 @@
+extends:
+  - recommended
+
+apis:
+  rungo:
+    root: docs/api/openapi.yaml
+
+rules:
+  # Общие 4xx (401/403/429/500) описаны в разделе "Ошибки" и возвращаются
+  # единым форматом Error, поэтому не дублируются в каждой операции.
+  operation-4xx-response: off
+  security-defined: error
+  operation-operationId-unique: error
+  no-unused-components: warn
