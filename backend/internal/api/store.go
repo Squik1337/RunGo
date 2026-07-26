@@ -3,11 +3,13 @@ package api
 import (
 	"context"
 	"errors"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Squik1337/RunGo/backend/internal/duel"
 	"github.com/Squik1337/RunGo/backend/internal/geo"
 	"github.com/Squik1337/RunGo/backend/internal/territory"
 )
@@ -86,7 +88,9 @@ type Store interface {
 	UserByEmail(ctx context.Context, email string) (User, error)
 	UserByTelegramID(ctx context.Context, telegramID int64) (User, error)
 	AddCapturedArea(ctx context.Context, userID string, areaM2 float64) error
+	AddDuelWin(ctx context.Context, userID string) error
 	Leaderboard(ctx context.Context, limit int) ([]User, error)
+	UserByUsername(ctx context.Context, username string) (User, error)
 
 	CreateRun(ctx context.Context, run Run) (Run, error)
 	Run(ctx context.Context, id string) (Run, error)
@@ -100,6 +104,11 @@ type Store interface {
 	ExtendTerritory(ctx context.Context, territoryID string, expiresAt time.Time) error
 	RecordCapture(ctx context.Context, capture Capture) error
 	CapturesSince(ctx context.Context, userID string, since time.Time) (int, error)
+
+	CreateDuel(ctx context.Context, d duel.Duel) (duel.Duel, error)
+	Duel(ctx context.Context, id string) (duel.Duel, error)
+	UpdateDuel(ctx context.Context, d duel.Duel) error
+	DuelsForUser(ctx context.Context, userID string, status duel.Status) ([]duel.Duel, error)
 }
 
 // MemoryStore — потокобезопасное хранилище в памяти.
@@ -108,6 +117,7 @@ type MemoryStore struct {
 	users       map[string]User
 	runs        map[string]Run
 	territories map[string]territory.Territory
+	duels       map[string]duel.Duel
 	captures    []Capture
 	seq         int
 }
@@ -118,6 +128,7 @@ func NewMemoryStore() *MemoryStore {
 		users:       map[string]User{},
 		runs:        map[string]Run{},
 		territories: map[string]territory.Territory{},
+		duels:       map[string]duel.Duel{},
 	}
 }
 
@@ -189,6 +200,31 @@ func (s *MemoryStore) AddCapturedArea(_ context.Context, userID string, areaM2 f
 	u.TotalAreaM2 += areaM2
 	s.users[userID] = u
 	return nil
+}
+
+// AddDuelWin увеличивает счётчик побед в дуэлях.
+func (s *MemoryStore) AddDuelWin(_ context.Context, userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, ok := s.users[userID]
+	if !ok {
+		return ErrNotFound
+	}
+	u.DuelWins++
+	s.users[userID] = u
+	return nil
+}
+
+// UserByUsername ищет пользователя по имени.
+func (s *MemoryStore) UserByUsername(_ context.Context, username string) (User, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, u := range s.users {
+		if u.Username == username {
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
 }
 
 // Leaderboard возвращает пользователей, отсортированных по рейтингу.
@@ -366,6 +402,58 @@ func (s *MemoryStore) CapturesSince(_ context.Context, userID string, since time
 		}
 	}
 	return count, nil
+}
+
+// CreateDuel сохраняет новый вызов.
+func (s *MemoryStore) CreateDuel(_ context.Context, d duel.Duel) (duel.Duel, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d.ID = s.nextID("duel")
+	s.duels[d.ID] = d
+	return d, nil
+}
+
+// Duel возвращает дуэль по идентификатору.
+func (s *MemoryStore) Duel(_ context.Context, id string) (duel.Duel, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	d, ok := s.duels[id]
+	if !ok {
+		return duel.Duel{}, ErrNotFound
+	}
+	return d, nil
+}
+
+// UpdateDuel перезаписывает состояние дуэли.
+func (s *MemoryStore) UpdateDuel(_ context.Context, d duel.Duel) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.duels[d.ID]; !ok {
+		return ErrNotFound
+	}
+	s.duels[d.ID] = d
+	return nil
+}
+
+// DuelsForUser возвращает дуэли пользователя, новые сверху. Пустой status
+// означает выборку без фильтра.
+func (s *MemoryStore) DuelsForUser(_ context.Context, userID string, status duel.Status) ([]duel.Duel, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []duel.Duel
+	for _, d := range s.duels {
+		if !d.IsParticipant(userID) || (status != "" && d.Status != status) {
+			continue
+		}
+		out = append(out, d)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return out, nil
 }
 
 func sortByScoreDesc(items []User) {
