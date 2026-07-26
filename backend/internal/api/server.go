@@ -73,6 +73,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /v1/runs/{runId}", s.authenticated(s.getRun))
 	mux.Handle("POST /v1/runs/{runId}/points", s.authenticated(s.uploadPoints))
 	mux.Handle("POST /v1/runs/{runId}/finish", s.authenticated(s.finishRun))
+	mux.Handle("POST /v1/duels", s.authenticated(s.createDuel))
+	mux.Handle("GET /v1/duels", s.authenticated(s.listDuels))
+	mux.Handle("POST /v1/duels/{duelId}/accept", s.authenticated(s.acceptDuel))
+	mux.Handle("POST /v1/duels/{duelId}/decline", s.authenticated(s.declineDuel))
+	mux.Handle("POST /v1/duels/{duelId}/runs", s.authenticated(s.submitDuelRun))
 	mux.Handle("GET /v1/territories", s.authenticated(s.listTerritories))
 	mux.Handle("GET /v1/leaderboard", s.authenticated(s.leaderboard))
 	return mux

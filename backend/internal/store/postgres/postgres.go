@@ -104,6 +104,26 @@ func (s *Store) UserByTelegramID(ctx context.Context, telegramID int64) (api.Use
 	return scanUser(row)
 }
 
+// UserByUsername ищет пользователя по имени.
+func (s *Store) UserByUsername(ctx context.Context, username string) (api.User, error) {
+	row := s.pool.QueryRow(ctx,
+		`SELECT `+userColumns+` FROM users WHERE username = $1 AND deleted_at IS NULL`, username)
+	return scanUser(row)
+}
+
+// AddDuelWin увеличивает счётчик побед в дуэлях.
+func (s *Store) AddDuelWin(ctx context.Context, userID string) error {
+	tag, err := s.pool.Exec(ctx,
+		`UPDATE users SET duel_wins = duel_wins + 1, updated_at = now() WHERE id = $1`, userID)
+	if err != nil {
+		return translate(err)
+	}
+	if tag.RowsAffected() == 0 {
+		return api.ErrNotFound
+	}
+	return nil
+}
+
 // AddCapturedArea увеличивает суммарную площадь и пересчитывает счётчик захватов.
 func (s *Store) AddCapturedArea(ctx context.Context, userID string, areaM2 float64) error {
 	tag, err := s.pool.Exec(ctx, `
