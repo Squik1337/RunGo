@@ -11,6 +11,22 @@ jobs:
     defaults:
       run:
         working-directory: backend
+    services:
+      postgres:
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: rungo
+          POSTGRES_PASSWORD: rungo
+          POSTGRES_DB: rungo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rungo -d rungo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RUNGO_TEST_DATABASE_URL: postgres://rungo:rungo@localhost:5432/rungo?sslmode=disable
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5

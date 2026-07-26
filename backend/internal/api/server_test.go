@@ -2,37 +2,90 @@ package api
 
 import (
 	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/Squik1337/RunGo/backend/internal/auth"
 	"github.com/Squik1337/RunGo/backend/internal/geo"
 	"github.com/Squik1337/RunGo/backend/internal/territory"
 )
 
 var startedAt = time.Date(2026, 7, 26, 8, 0, 0, 0, time.UTC)
 
+const (
+	testSecret   = "test-secret-not-a-real-key"
+	testBotToken = "123456:test-bot-token"
+)
+
 type testEnv struct {
 	t       *testing.T
 	handler http.Handler
 	store   *MemoryStore
+	issuer  *auth.Issuer
+	now     time.Time
+	tokens  map[string]string
 }
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+	now := startedAt.Add(time.Hour)
+	issuer, err := auth.NewIssuer(testSecret, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("не удалось создать issuer: %v", err)
+	}
 	store := NewMemoryStore()
 	srv := NewServer(Options{
-		Store: store,
-		Rules: territory.DefaultRules(),
-		Now:   func() time.Time { return startedAt.Add(time.Hour) },
+		Store:            store,
+		Issuer:           issuer,
+		TelegramBotToken: testBotToken,
+		Rules:            territory.DefaultRules(),
+		Now:              func() time.Time { return now },
 	})
-	return &testEnv{t: t, handler: srv.Handler(), store: store}
+	return &testEnv{
+		t: t, handler: srv.Handler(), store: store,
+		issuer: issuer, now: now, tokens: map[string]string{},
+	}
 }
 
-func (e *testEnv) do(method, path, userID string, body any) *httptest.ResponseRecorder {
+// user регистрирует пользователя, запоминает его access-токен и возвращает id.
+func (e *testEnv) user(username string) string {
+	e.t.Helper()
+	rec := e.do(http.MethodPost, "/v1/auth/register", "", map[string]any{
+		"email":    username + "@example.com",
+		"password": "password123",
+		"username": username,
+	})
+	if rec.Code != http.StatusCreated {
+		e.t.Fatalf("регистрация %s: код %d, тело %s", username, rec.Code, rec.Body)
+	}
+	resp := decode[authResponse](e.t, rec)
+	e.tokens[username] = resp.AccessToken
+	return resp.User.ID
+}
+
+type authResponse struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiresIn    int    `json:"expires_in"`
+	User         struct {
+		ID       string `json:"id"`
+		Username string `json:"username"`
+		Email    string `json:"email"`
+	} `json:"user"`
+}
+
+func (e *testEnv) do(method, path, username string, body any) *httptest.ResponseRecorder {
 	e.t.Helper()
 	var buf bytes.Buffer
 	if body != nil {
@@ -41,8 +94,8 @@ func (e *testEnv) do(method, path, userID string, body any) *httptest.ResponseRe
 		}
 	}
 	req := httptest.NewRequest(method, path, &buf)
-	if userID != "" {
-		req.Header.Set("X-User-ID", userID)
+	if token, ok := e.tokens[username]; ok {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	rec := httptest.NewRecorder()
 	e.handler.ServeHTTP(rec, req)
@@ -92,25 +145,13 @@ func squareTrackPoints(center geo.Point, sideM float64, pointsPerSide int) []map
 	return out
 }
 
-func (e *testEnv) recordRun(userID, clientRunID string, points []map[string]any) map[string]any {
+// recordRun проводит полный цикл: создание, точки, завершение.
+func (e *testEnv) recordRun(username, clientRunID string, points []map[string]any) map[string]any {
 	e.t.Helper()
-	rec := e.do(http.MethodPost, "/v1/runs", userID, map[string]any{
-		"client_run_id": clientRunID,
-		"started_at":    startedAt,
-		"source":        "app_android",
-	})
-	if rec.Code != http.StatusCreated {
-		e.t.Fatalf("создание пробежки: код %d, тело %s", rec.Code, rec.Body)
-	}
-	run := decode[map[string]any](e.t, rec)
-	runID := run["id"].(string)
+	runID := e.startRun(username, clientRunID)
+	e.uploadPoints(username, runID, points)
 
-	rec = e.do(http.MethodPost, "/v1/runs/"+runID+"/points", userID, map[string]any{"points": points})
-	if rec.Code != http.StatusAccepted {
-		e.t.Fatalf("загрузка точек: код %d, тело %s", rec.Code, rec.Body)
-	}
-
-	rec = e.do(http.MethodPost, "/v1/runs/"+runID+"/finish", userID, map[string]any{
+	rec := e.do(http.MethodPost, "/v1/runs/"+runID+"/finish", username, map[string]any{
 		"finished_at": startedAt.Add(20 * time.Minute),
 	})
 	if rec.Code != http.StatusAccepted {
@@ -119,11 +160,102 @@ func (e *testEnv) recordRun(userID, clientRunID string, points []map[string]any)
 	return decode[map[string]any](e.t, rec)
 }
 
+func (e *testEnv) startRun(username, clientRunID string) string {
+	e.t.Helper()
+	rec := e.do(http.MethodPost, "/v1/runs", username, map[string]any{
+		"client_run_id": clientRunID,
+		"started_at":    startedAt,
+		"source":        "app_android",
+	})
+	if rec.Code != http.StatusCreated {
+		e.t.Fatalf("создание пробежки: код %d, тело %s", rec.Code, rec.Body)
+	}
+	return decode[map[string]any](e.t, rec)["id"].(string)
+}
+
+func (e *testEnv) uploadPoints(username, runID string, points []map[string]any) {
+	e.t.Helper()
+	rec := e.do(http.MethodPost, "/v1/runs/"+runID+"/points", username,
+		map[string]any{"points": points})
+	if rec.Code != http.StatusAccepted {
+		e.t.Fatalf("загрузка точек: код %d, тело %s", rec.Code, rec.Body)
+	}
+}
+
 func TestHealth(t *testing.T) {
 	env := newTestEnv(t)
-	rec := env.do(http.MethodGet, "/v1/health", "", nil)
-	if rec.Code != http.StatusOK {
+	if rec := env.do(http.MethodGet, "/v1/health", "", nil); rec.Code != http.StatusOK {
 		t.Fatalf("код = %d, ожидался 200", rec.Code)
+	}
+}
+
+func TestRegisterLoginRefresh(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+
+	login := env.do(http.MethodPost, "/v1/auth/login", "", map[string]any{
+		"email": "RUNNER@example.com", "password": "password123",
+	})
+	if login.Code != http.StatusOK {
+		t.Fatalf("вход: код %d, тело %s", login.Code, login.Body)
+	}
+	tokens := decode[authResponse](t, login)
+	if tokens.AccessToken == "" || tokens.RefreshToken == "" {
+		t.Fatal("вход должен возвращать пару токенов")
+	}
+	if tokens.ExpiresIn != int(auth.AccessTokenTTL.Seconds()) {
+		t.Fatalf("expires_in = %d", tokens.ExpiresIn)
+	}
+
+	refresh := env.do(http.MethodPost, "/v1/auth/refresh", "", map[string]any{
+		"refresh_token": tokens.RefreshToken,
+	})
+	if refresh.Code != http.StatusOK {
+		t.Fatalf("обновление токена: код %d, тело %s", refresh.Code, refresh.Body)
+	}
+
+	// Access-токен нельзя предъявить как refresh.
+	bad := env.do(http.MethodPost, "/v1/auth/refresh", "", map[string]any{
+		"refresh_token": tokens.AccessToken,
+	})
+	if bad.Code != http.StatusUnauthorized {
+		t.Fatalf("access как refresh: код %d, ожидался 401", bad.Code)
+	}
+}
+
+func TestRegisterValidationAndConflict(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+
+	cases := []struct {
+		name string
+		body map[string]any
+		code int
+	}{
+		{"без email", map[string]any{"password": "password123", "username": "a"}, http.StatusUnprocessableEntity},
+		{"короткий пароль", map[string]any{"email": "a@b.c", "password": "123", "username": "a"}, http.StatusUnprocessableEntity},
+		{"дубль email", map[string]any{"email": "runner@example.com", "password": "password123", "username": "other"}, http.StatusConflict},
+		{"дубль username", map[string]any{"email": "other@example.com", "password": "password123", "username": "runner"}, http.StatusConflict},
+	}
+	for _, c := range cases {
+		if rec := env.do(http.MethodPost, "/v1/auth/register", "", c.body); rec.Code != c.code {
+			t.Fatalf("%s: код %d, ожидался %d (%s)", c.name, rec.Code, c.code, rec.Body)
+		}
+	}
+}
+
+func TestLoginWrongCredentials(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+
+	for _, body := range []map[string]any{
+		{"email": "runner@example.com", "password": "wrong-password"},
+		{"email": "ghost@example.com", "password": "password123"},
+	} {
+		rec := env.do(http.MethodPost, "/v1/auth/login", "", body)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("код %d, ожидался 401 (%s)", rec.Code, rec.Body)
+		}
 	}
 }
 
@@ -136,10 +268,87 @@ func TestAuthRequired(t *testing.T) {
 	if got := decode[map[string]any](t, rec)["code"]; got != "unauthorized" {
 		t.Fatalf("код ошибки = %v, ожидался unauthorized", got)
 	}
+
+	env.tokens["broken"] = "не-токен"
+	if rec := env.do(http.MethodGet, "/v1/leaderboard", "broken", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("битый токен: код %d, ожидался 401", rec.Code)
+	}
+}
+
+func TestTelegramLoginCreatesUserOnce(t *testing.T) {
+	env := newTestEnv(t)
+	initData := telegramInitData(t, testBotToken, 555, "tg_runner", env.now)
+
+	first := env.do(http.MethodPost, "/v1/auth/telegram", "", map[string]any{"init_data": initData})
+	if first.Code != http.StatusOK {
+		t.Fatalf("вход через Telegram: код %d, тело %s", first.Code, first.Body)
+	}
+	created := decode[authResponse](t, first)
+	if created.User.Username != "tg_runner" {
+		t.Fatalf("username = %q", created.User.Username)
+	}
+
+	second := env.do(http.MethodPost, "/v1/auth/telegram", "", map[string]any{"init_data": initData})
+	if decode[authResponse](t, second).User.ID != created.User.ID {
+		t.Fatal("повторный вход должен возвращать того же пользователя")
+	}
+
+	forged := env.do(http.MethodPost, "/v1/auth/telegram", "", map[string]any{
+		"init_data": telegramInitData(t, "другой-токен", 555, "tg_runner", env.now),
+	})
+	if forged.Code != http.StatusUnauthorized {
+		t.Fatalf("подделка подписи: код %d, ожидался 401", forged.Code)
+	}
+}
+
+// telegramInitData собирает подписанные данные Telegram Mini App.
+func telegramInitData(t *testing.T, botToken string, id int64, username string, now time.Time) string {
+	t.Helper()
+	user, err := json.Marshal(map[string]any{"id": id, "username": username, "first_name": "Test"})
+	if err != nil {
+		t.Fatalf("не удалось собрать user: %v", err)
+	}
+	values := url.Values{
+		"auth_date": {strconv.FormatInt(now.Unix(), 10)},
+		"query_id":  {"AAH"},
+		"user":      {string(user)},
+	}
+
+	pairs := make([]string, 0, len(values))
+	for key := range values {
+		pairs = append(pairs, key+"="+values.Get(key))
+	}
+	sort.Strings(pairs)
+
+	secret := hmac.New(sha256.New, []byte("WebAppData"))
+	secret.Write([]byte(botToken))
+	mac := hmac.New(sha256.New, secret.Sum(nil))
+	mac.Write([]byte(strings.Join(pairs, "\n")))
+
+	values.Set("hash", hex.EncodeToString(mac.Sum(nil)))
+	return values.Encode()
+}
+
+func TestCurrentUser(t *testing.T) {
+	env := newTestEnv(t)
+	id := env.user("runner")
+
+	rec := env.do(http.MethodGet, "/v1/users/me", "runner", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("код %d, тело %s", rec.Code, rec.Body)
+	}
+	resp := decode[map[string]any](t, rec)
+	if resp["id"] != id || resp["username"] != "runner" {
+		t.Fatalf("неожиданный профиль: %v", resp)
+	}
+	if rank, ok := resp["rank"].(map[string]any); !ok || rank["name"] != "iron" {
+		t.Fatalf("ранг новичка = %v", resp["rank"])
+	}
 }
 
 func TestCreateRunIsIdempotent(t *testing.T) {
 	env := newTestEnv(t)
+	env.user("runner")
 	body := map[string]any{"client_run_id": "c-1", "started_at": startedAt}
 
 	first := env.do(http.MethodPost, "/v1/runs", "runner", body)
@@ -157,13 +366,15 @@ func TestCreateRunIsIdempotent(t *testing.T) {
 
 func TestCreateRunValidation(t *testing.T) {
 	env := newTestEnv(t)
+	env.user("runner")
+
 	rec := env.do(http.MethodPost, "/v1/runs", "runner", map[string]any{"client_run_id": "c-1"})
 	if rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("код = %d, ожидался 422", rec.Code)
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/runs", strings.NewReader("{"))
-	req.Header.Set("X-User-ID", "runner")
+	req.Header.Set("Authorization", "Bearer "+env.tokens["runner"])
 	rec = httptest.NewRecorder()
 	env.handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnprocessableEntity {
@@ -173,6 +384,7 @@ func TestCreateRunValidation(t *testing.T) {
 
 func TestRunLifecycleCapturesTerritory(t *testing.T) {
 	env := newTestEnv(t)
+	userID := env.user("runner")
 	center := geo.Point{Lat: 55.75, Lon: 37.62}
 	run := env.recordRun("runner", "c-1", squareTrackPoints(center, 200, 8))
 
@@ -184,6 +396,18 @@ func TestRunLifecycleCapturesTerritory(t *testing.T) {
 	}
 	if dist := run["distance_m"].(float64); dist < 700 || dist > 900 {
 		t.Fatalf("дистанция = %.0f м, ожидалось ~800 м", dist)
+	}
+
+	user, err := env.store.User(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("не удалось прочитать пользователя: %v", err)
+	}
+	if user.TotalAreaM2 != run["captured_area_m2"].(float64) {
+		t.Fatalf("агрегат площади = %.0f, ожидалось %.0f", user.TotalAreaM2, run["captured_area_m2"])
+	}
+	used, err := env.store.CapturesSince(context.Background(), userID, env.now.Add(-time.Hour))
+	if err != nil || used != 1 {
+		t.Fatalf("захватов в журнале = %d (err=%v), ожидался 1", used, err)
 	}
 
 	rec := env.do(http.MethodGet, "/v1/territories?bbox=37.60,55.74,37.64,55.76", "runner", nil)
@@ -215,41 +439,99 @@ func TestRunLifecycleCapturesTerritory(t *testing.T) {
 	if len(ring) < 4 || ring[0][0] != ring[len(ring)-1][0] || ring[0][1] != ring[len(ring)-1][1] {
 		t.Fatal("контур GeoJSON должен быть явно замкнут")
 	}
-	if feature.Properties["owner_id"] != "runner" {
-		t.Fatalf("владелец = %v, ожидался runner", feature.Properties["owner_id"])
+	if feature.Properties["owner_id"] != userID {
+		t.Fatalf("владелец = %v, ожидался %s", feature.Properties["owner_id"], userID)
 	}
 }
 
 func TestRecaptureTransfersTerritory(t *testing.T) {
 	env := newTestEnv(t)
-	center := geo.Point{Lat: 55.75, Lon: 37.62}
-	points := squareTrackPoints(center, 200, 8)
+	env.user("owner")
+	raiderID := env.user("raider")
+	points := squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 200, 8)
 
 	env.recordRun("owner", "c-owner", points)
 	env.recordRun("raider", "c-raider", points)
 
-	items, err := env.store.TerritoriesInBBox(BBox{MinLon: 37.6, MinLat: 55.74, MaxLon: 37.64, MaxLat: 55.76})
+	items, err := env.store.TerritoriesInBBox(context.Background(),
+		BBox{MinLon: 37.6, MinLat: 55.74, MaxLon: 37.64, MaxLat: 55.76})
 	if err != nil {
 		t.Fatalf("не удалось прочитать территории: %v", err)
 	}
 	if len(items) != 1 {
 		t.Fatalf("территорий = %d, ожидалась 1 (перезахват, а не новая)", len(items))
 	}
-	if items[0].OwnerID != "raider" {
-		t.Fatalf("владелец = %s, ожидался raider", items[0].OwnerID)
+	if items[0].OwnerID != raiderID {
+		t.Fatalf("владелец = %s, ожидался %s", items[0].OwnerID, raiderID)
+	}
+}
+
+func TestFreeDailyCaptureLimit(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+
+	// Лимит по умолчанию — 5 захватов в сутки, делаем шесть разных петель.
+	var lastRun map[string]any
+	for i := 0; i < 6; i++ {
+		center := geo.Point{Lat: 55.75 + float64(i)*0.02, Lon: 37.62}
+		lastRun = env.recordRun("runner", "c-"+strconv.Itoa(i), squareTrackPoints(center, 200, 8))
+	}
+
+	if lastRun["capture_limit_reached"] != true {
+		t.Fatalf("шестая пробежка должна упереться в лимит: %v", lastRun)
+	}
+	if area := lastRun["captured_area_m2"].(float64); area != 0 {
+		t.Fatalf("после лимита площадь = %.0f, ожидался 0", area)
+	}
+	total, err := env.store.CapturesSince(context.Background(), env.userID("runner"), env.now.Add(-24*time.Hour))
+	if err != nil {
+		t.Fatalf("ошибка чтения журнала: %v", err)
+	}
+	if total != 5 {
+		t.Fatalf("захватов = %d, ожидалось 5", total)
+	}
+}
+
+// userID находит идентификатор зарегистрированного пользователя.
+func (e *testEnv) userID(username string) string {
+	e.t.Helper()
+	rec := e.do(http.MethodGet, "/v1/users/me", username, nil)
+	if rec.Code != http.StatusOK {
+		e.t.Fatalf("профиль %s: код %d", username, rec.Code)
+	}
+	return decode[map[string]any](e.t, rec)["id"].(string)
+}
+
+func TestProUserIgnoresCaptureLimit(t *testing.T) {
+	env := newTestEnv(t)
+	id := env.user("pro")
+	user, err := env.store.User(context.Background(), id)
+	if err != nil {
+		t.Fatalf("чтение пользователя: %v", err)
+	}
+	user.IsPro = true
+	env.store.users[id] = user
+
+	var lastRun map[string]any
+	for i := 0; i < 6; i++ {
+		center := geo.Point{Lat: 55.75 + float64(i)*0.02, Lon: 37.62}
+		lastRun = env.recordRun("pro", "c-"+strconv.Itoa(i), squareTrackPoints(center, 200, 8))
+	}
+	if _, limited := lastRun["capture_limit_reached"]; limited {
+		t.Fatal("Pro-подписка не должна упираться в суточный лимит")
+	}
+	if area := lastRun["captured_area_m2"].(float64); area < 30_000 {
+		t.Fatalf("площадь = %.0f, ожидалось ~40000", area)
 	}
 }
 
 func TestFinishRejectsMockLocation(t *testing.T) {
 	env := newTestEnv(t)
-	rec := env.do(http.MethodPost, "/v1/runs", "cheater", map[string]any{
-		"client_run_id": "c-1", "started_at": startedAt,
-	})
-	runID := decode[map[string]any](t, rec)["id"].(string)
-	env.do(http.MethodPost, "/v1/runs/"+runID+"/points", "cheater",
-		map[string]any{"points": squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 200, 8)})
+	env.user("cheater")
+	runID := env.startRun("cheater", "c-1")
+	env.uploadPoints("cheater", runID, squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 200, 8))
 
-	rec = env.do(http.MethodPost, "/v1/runs/"+runID+"/finish", "cheater", map[string]any{
+	rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/finish", "cheater", map[string]any{
 		"finished_at":   startedAt.Add(10 * time.Minute),
 		"mock_location": true,
 	})
@@ -262,12 +544,21 @@ func TestFinishRejectsMockLocation(t *testing.T) {
 	}
 }
 
+func TestFinishValidation(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+	runID := env.startRun("runner", "c-1")
+
+	if rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/finish", "runner",
+		map[string]any{}); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("без finished_at: код %d, ожидался 422", rec.Code)
+	}
+}
+
 func TestUploadPointsValidation(t *testing.T) {
 	env := newTestEnv(t)
-	rec := env.do(http.MethodPost, "/v1/runs", "runner", map[string]any{
-		"client_run_id": "c-1", "started_at": startedAt,
-	})
-	runID := decode[map[string]any](t, rec)["id"].(string)
+	env.user("runner")
+	runID := env.startRun("runner", "c-1")
 
 	if rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/points", "runner",
 		map[string]any{"points": []any{}}); rec.Code != http.StatusUnprocessableEntity {
@@ -282,22 +573,36 @@ func TestUploadPointsValidation(t *testing.T) {
 
 	if rec := env.do(http.MethodPost, "/v1/runs/unknown/points", "runner",
 		map[string]any{"points": bad}); rec.Code != http.StatusNotFound {
-		t.Fatalf("чужая пробежка: код %d, ожидался 404", rec.Code)
+		t.Fatalf("неизвестная пробежка: код %d, ожидался 404", rec.Code)
+	}
+}
+
+func TestDuplicatePointsAreSkipped(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+	runID := env.startRun("runner", "c-1")
+	points := squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 200, 4)
+
+	env.uploadPoints("runner", runID, points)
+	rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/points", "runner",
+		map[string]any{"points": points})
+	resp := decode[map[string]int](t, rec)
+	if resp["accepted"] != 0 || resp["rejected"] != len(points) {
+		t.Fatalf("повторная отправка: %v", resp)
 	}
 }
 
 func TestPointsRejectedAfterFinish(t *testing.T) {
 	env := newTestEnv(t)
+	env.user("runner")
 	points := squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 200, 8)
-	env.recordRun("runner", "c-1", points)
+	runID := env.startRun("runner", "c-1")
+	env.uploadPoints("runner", runID, points)
 
-	runs, _ := env.store.Leaderboard(10)
-	if len(runs) == 0 {
-		t.Fatal("ожидалась статистика бегуна")
-	}
-	var runID string
-	for id := range env.store.runs {
-		runID = id
+	rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/finish", "runner",
+		map[string]any{"finished_at": startedAt.Add(20 * time.Minute)})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("завершение: код %d", rec.Code)
 	}
 
 	if rec := env.do(http.MethodPost, "/v1/runs/"+runID+"/points", "runner",
@@ -312,10 +617,9 @@ func TestPointsRejectedAfterFinish(t *testing.T) {
 
 func TestGetRunHidesOtherUsersRuns(t *testing.T) {
 	env := newTestEnv(t)
-	rec := env.do(http.MethodPost, "/v1/runs", "runner", map[string]any{
-		"client_run_id": "c-1", "started_at": startedAt,
-	})
-	runID := decode[map[string]any](t, rec)["id"].(string)
+	env.user("runner")
+	env.user("stranger")
+	runID := env.startRun("runner", "c-1")
 
 	if rec := env.do(http.MethodGet, "/v1/runs/"+runID, "runner", nil); rec.Code != http.StatusOK {
 		t.Fatalf("владелец: код %d, ожидался 200", rec.Code)
@@ -327,6 +631,7 @@ func TestGetRunHidesOtherUsersRuns(t *testing.T) {
 
 func TestTerritoriesBBoxValidation(t *testing.T) {
 	env := newTestEnv(t)
+	env.user("runner")
 	for _, bbox := range []string{"", "1,2,3", "a,2,3,4", "40,60,30,50"} {
 		rec := env.do(http.MethodGet, "/v1/territories?bbox="+bbox, "runner", nil)
 		if rec.Code != http.StatusBadRequest {
@@ -335,10 +640,34 @@ func TestTerritoriesBBoxValidation(t *testing.T) {
 	}
 }
 
+func TestExpiredTerritoriesAreHidden(t *testing.T) {
+	env := newTestEnv(t)
+	env.user("runner")
+	if _, err := env.store.SaveTerritory(context.Background(), territory.Territory{
+		OwnerID: "owner",
+		Polygon: geo.Polygon{Ring: []geo.Point{
+			{Lat: 55.75, Lon: 37.62}, {Lat: 55.751, Lon: 37.62}, {Lat: 55.751, Lon: 37.621},
+		}},
+		AreaM2:    5_000,
+		ExpiresAt: env.now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatalf("сохранение территории: %v", err)
+	}
+
+	rec := env.do(http.MethodGet, "/v1/territories?bbox=37.60,55.74,37.64,55.76", "runner", nil)
+	fc := decode[struct {
+		Features []map[string]any `json:"features"`
+	}](t, rec)
+	if len(fc.Features) != 0 {
+		t.Fatalf("просроченные территории не должны отдаваться, получено %d", len(fc.Features))
+	}
+}
+
 func TestLeaderboardOrdersByScore(t *testing.T) {
 	env := newTestEnv(t)
-	center := geo.Point{Lat: 55.75, Lon: 37.62}
-	env.recordRun("small", "c-small", squareTrackPoints(center, 150, 8))
+	env.user("small")
+	env.user("big")
+	env.recordRun("small", "c-small", squareTrackPoints(geo.Point{Lat: 55.75, Lon: 37.62}, 150, 8))
 	env.recordRun("big", "c-big", squareTrackPoints(geo.Point{Lat: 56.0, Lon: 38.0}, 400, 8))
 
 	rec := env.do(http.MethodGet, "/v1/leaderboard?limit=5", "small", nil)
@@ -371,116 +700,10 @@ func TestLeaderboardOrdersByScore(t *testing.T) {
 		t.Fatal("ранг должен рассчитываться")
 	}
 
-	if rec := env.do(http.MethodGet, "/v1/leaderboard?limit=0", "small", nil); rec.Code != http.StatusBadRequest {
-		t.Fatalf("limit=0: код %d, ожидался 400", rec.Code)
-	}
-	if rec := env.do(http.MethodGet, "/v1/leaderboard?limit=abc", "small", nil); rec.Code != http.StatusBadRequest {
-		t.Fatalf("limit=abc: код %d, ожидался 400", rec.Code)
-	}
-}
-
-func TestMemoryStoreAppendPointsSkipsDuplicates(t *testing.T) {
-	store := NewMemoryStore()
-	run, err := store.CreateRun(Run{UserID: "u", ClientRunID: "c", Status: "active"})
-	if err != nil {
-		t.Fatalf("не удалось создать пробежку: %v", err)
-	}
-	points := []geo.Point{{TimeS: 0}, {TimeS: 1}, {TimeS: 1}}
-
-	accepted, err := store.AppendPoints(run.ID, points)
-	if err != nil || accepted != 2 {
-		t.Fatalf("принято %d точек (err=%v), ожидалось 2", accepted, err)
-	}
-	if _, err := store.AppendPoints("missing", points); err == nil {
-		t.Fatal("ожидалась ошибка для неизвестной пробежки")
-	}
-	if err := store.UpdateRun(Run{ID: "missing"}); err == nil {
-		t.Fatal("обновление неизвестной пробежки должно возвращать ошибку")
-	}
-	if _, err := store.RunByClientID("u", "unknown"); err == nil {
-		t.Fatal("ожидалась ошибка для неизвестного client_run_id")
-	}
-}
-
-func TestMemoryStoreTerritoryOperations(t *testing.T) {
-	store := NewMemoryStore()
-	poly := geo.Polygon{Ring: []geo.Point{
-		{Lat: 55.75, Lon: 37.62}, {Lat: 55.751, Lon: 37.62}, {Lat: 55.751, Lon: 37.621},
-	}}
-	if err := store.SaveTerritory(territory.Territory{
-		OwnerID:   "owner",
-		Polygon:   poly,
-		AreaM2:    5_000,
-		ExpiresAt: startedAt.Add(time.Hour),
-	}); err != nil {
-		t.Fatalf("сохранение территории: %v", err)
-	}
-
-	items, err := store.TerritoriesInBBox(BBox{MinLon: 37.6, MinLat: 55.74, MaxLon: 37.64, MaxLat: 55.76})
-	if err != nil || len(items) != 1 {
-		t.Fatalf("получено %d территорий (err=%v), ожидалась 1", len(items), err)
-	}
-	id := items[0].ID
-
-	if err := store.ReplaceOwner(id, "raider", startedAt, startedAt.Add(2*time.Hour)); err != nil {
-		t.Fatalf("перезахват: %v", err)
-	}
-	if err := store.ExtendTerritory(id, startedAt.Add(3*time.Hour)); err != nil {
-		t.Fatalf("продление: %v", err)
-	}
-	items, _ = store.TerritoriesInBBox(BBox{MinLon: 37.6, MinLat: 55.74, MaxLon: 37.64, MaxLat: 55.76})
-	if items[0].OwnerID != "raider" || !items[0].ExpiresAt.Equal(startedAt.Add(3*time.Hour)) {
-		t.Fatalf("территория обновлена неверно: %+v", items[0])
-	}
-
-	if err := store.ReplaceOwner("missing", "x", startedAt, startedAt); err == nil {
-		t.Fatal("ожидалась ошибка для неизвестной территории")
-	}
-	if err := store.ExtendTerritory("missing", startedAt); err == nil {
-		t.Fatal("ожидалась ошибка для неизвестной территории")
-	}
-
-	outside, _ := store.TerritoriesInBBox(BBox{MinLon: 0, MinLat: 0, MaxLon: 1, MaxLat: 1})
-	if len(outside) != 0 {
-		t.Fatalf("вне bbox территорий быть не должно, получено %d", len(outside))
-	}
-}
-
-func TestExpiredTerritoriesAreHidden(t *testing.T) {
-	env := newTestEnv(t)
-	if err := env.store.SaveTerritory(territory.Territory{
-		ID:        "stale",
-		OwnerID:   "owner",
-		Polygon:   geo.Polygon{Ring: []geo.Point{{Lat: 55.75, Lon: 37.62}, {Lat: 55.751, Lon: 37.62}, {Lat: 55.751, Lon: 37.621}}},
-		AreaM2:    5_000,
-		ExpiresAt: startedAt.Add(-time.Hour),
-	}); err != nil {
-		t.Fatalf("сохранение территории: %v", err)
-	}
-
-	rec := env.do(http.MethodGet, "/v1/territories?bbox=37.60,55.74,37.64,55.76", "runner", nil)
-	fc := decode[struct {
-		Features []map[string]any `json:"features"`
-	}](t, rec)
-	if len(fc.Features) != 0 {
-		t.Fatalf("просроченные территории не должны отдаваться, получено %d", len(fc.Features))
-	}
-}
-
-func TestStatsDefaults(t *testing.T) {
-	store := NewMemoryStore()
-	st, err := store.Stats("newbie")
-	if err != nil {
-		t.Fatalf("ошибка: %v", err)
-	}
-	if st.UserID != "newbie" || st.TotalAreaM2 != 0 {
-		t.Fatalf("ожидались пустые агрегаты, получено %+v", st)
-	}
-	if err := store.SaveStats(UserStats{UserID: "newbie", Username: "newbie", TotalAreaM2: 10}); err != nil {
-		t.Fatalf("сохранение агрегатов: %v", err)
-	}
-	if st, _ = store.Stats("newbie"); st.TotalAreaM2 != 10 {
-		t.Fatalf("агрегаты не сохранились: %+v", st)
+	for _, limit := range []string{"0", "abc", "500"} {
+		if rec := env.do(http.MethodGet, "/v1/leaderboard?limit="+limit, "small", nil); rec.Code != http.StatusBadRequest {
+			t.Fatalf("limit=%s: код %d, ожидался 400", limit, rec.Code)
+		}
 	}
 }
 
@@ -501,8 +724,7 @@ func TestBBoxOfEmptyTrack(t *testing.T) {
 }
 
 func TestGeoJSONPolygonEmptyRing(t *testing.T) {
-	got := geoJSONPolygon(geo.Polygon{})
-	coords := got["coordinates"].([][][]float64)
+	coords := geoJSONPolygon(geo.Polygon{})["coordinates"].([][][]float64)
 	if len(coords) != 1 || len(coords[0]) != 0 {
 		t.Fatalf("ожидался пустой контур, получено %v", coords)
 	}
@@ -516,9 +738,7 @@ func TestNewServerDefaults(t *testing.T) {
 	if srv.rules.RecaptureThresholdPct != territory.RecaptureThresholdPct {
 		t.Fatalf("правила по умолчанию не применились: %+v", srv.rules)
 	}
-	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/health", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("health вернул %d", rec.Code)
+	if srv.freeDailyCaptures != 5 {
+		t.Fatalf("лимит по умолчанию = %d, ожидалось 5", srv.freeDailyCaptures)
 	}
 }
