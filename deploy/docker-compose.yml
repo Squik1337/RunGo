@@ -49,8 +49,12 @@ services:
       dockerfile: Dockerfile
     environment:
       RUNGO_ADDR: ":8080"
+      RUNGO_STORAGE: postgres
       RUNGO_DATABASE_URL: postgres://rungo:rungo@postgres:5432/rungo?sslmode=disable
       RUNGO_REDIS_URL: redis://redis:6379/0
+      # Секреты берутся из окружения хоста и не хранятся в репозитории.
+      RUNGO_JWT_SECRET: ${RUNGO_JWT_SECRET:-}
+      RUNGO_TELEGRAM_BOT_TOKEN: ${RUNGO_TELEGRAM_BOT_TOKEN:-}
     ports:
       - "8080:8080"
     depends_on:

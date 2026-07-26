@@ -3,12 +3,14 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Squik1337/RunGo/backend/internal/auth"
 	"github.com/Squik1337/RunGo/backend/internal/geo"
 	"github.com/Squik1337/RunGo/backend/internal/platform/httpx"
 	"github.com/Squik1337/RunGo/backend/internal/territory"
@@ -18,6 +20,8 @@ import (
 // Options — зависимости и настройки HTTP-слоя.
 type Options struct {
 	Store             Store
+	Issuer            *auth.Issuer
+	TelegramBotToken  string
 	Rules             territory.Rules
 	FreeDailyCaptures int
 	Now               func() time.Time
@@ -25,10 +29,13 @@ type Options struct {
 
 // Server обслуживает REST API.
 type Server struct {
-	store     Store
-	processor *territory.Processor
-	rules     territory.Rules
-	now       func() time.Time
+	store             Store
+	issuer            *auth.Issuer
+	telegramBotToken  string
+	processor         *territory.Processor
+	rules             territory.Rules
+	freeDailyCaptures int
+	now               func() time.Time
 }
 
 // NewServer собирает сервер с маршрутами.
@@ -39,11 +46,17 @@ func NewServer(opts Options) *Server {
 	if opts.Rules.ToleranceM <= 0 {
 		opts.Rules = territory.DefaultRules()
 	}
+	if opts.FreeDailyCaptures <= 0 {
+		opts.FreeDailyCaptures = 5
+	}
 	return &Server{
-		store:     opts.Store,
-		processor: territory.NewProcessor(opts.Rules),
-		rules:     opts.Rules,
-		now:       opts.Now,
+		store:             opts.Store,
+		issuer:            opts.Issuer,
+		telegramBotToken:  opts.TelegramBotToken,
+		processor:         territory.NewProcessor(opts.Rules),
+		rules:             opts.Rules,
+		freeDailyCaptures: opts.FreeDailyCaptures,
+		now:               opts.Now,
 	}
 }
 
@@ -51,6 +64,11 @@ func NewServer(opts Options) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health", s.health)
+	mux.HandleFunc("POST /v1/auth/register", s.register)
+	mux.HandleFunc("POST /v1/auth/login", s.login)
+	mux.HandleFunc("POST /v1/auth/refresh", s.refresh)
+	mux.HandleFunc("POST /v1/auth/telegram", s.telegramLogin)
+	mux.Handle("GET /v1/users/me", s.authenticated(s.currentUser))
 	mux.Handle("POST /v1/runs", s.authenticated(s.createRun))
 	mux.Handle("GET /v1/runs/{runId}", s.authenticated(s.getRun))
 	mux.Handle("POST /v1/runs/{runId}/points", s.authenticated(s.uploadPoints))
@@ -60,21 +78,179 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// authenticated извлекает пользователя из запроса. Пока auth-service не готов,
-// используется заголовок X-User-ID; подпись JWT проверяется на его месте.
+// authenticated проверяет access-токен из заголовка Authorization.
 func (s *Server) authenticated(next func(http.ResponseWriter, *http.Request, string)) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		userID := r.Header.Get("X-User-ID")
-		if userID == "" {
-			httpx.Fail(w, http.StatusUnauthorized, "unauthorized", "требуется авторизация")
+		raw, ok := bearerToken(r)
+		if !ok {
+			httpx.Fail(w, http.StatusUnauthorized, "unauthorized", "требуется access-токен")
 			return
 		}
-		next(w, r, userID)
+		claims, err := s.issuer.Parse(raw, auth.KindAccess)
+		if err != nil {
+			httpx.Fail(w, http.StatusUnauthorized, "unauthorized", "токен недействителен или истёк")
+			return
+		}
+		next(w, r, claims.UserID)
 	})
+}
+
+func bearerToken(r *http.Request) (string, bool) {
+	header := r.Header.Get("Authorization")
+	if len(header) < 8 || !strings.EqualFold(header[:7], "bearer ") {
+		return "", false
+	}
+	token := strings.TrimSpace(header[7:])
+	return token, token != ""
 }
 
 func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	httpx.JSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+		Username string `json:"username"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	if !strings.Contains(req.Email, "@") || req.Username == "" {
+		httpx.Fail(w, http.StatusUnprocessableEntity, "validation_failed", "нужны корректный email и username")
+		return
+	}
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		httpx.Fail(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+
+	user, err := s.store.CreateUser(r.Context(), User{
+		Email:        strings.ToLower(req.Email),
+		PasswordHash: hash,
+		Username:     req.Username,
+	})
+	if errors.Is(err, ErrConflict) {
+		httpx.Fail(w, http.StatusConflict, "already_exists", "email или username уже заняты")
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	s.respondWithTokens(w, http.StatusCreated, user)
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+
+	user, err := s.store.UserByEmail(r.Context(), req.Email)
+	if errors.Is(err, ErrNotFound) {
+		httpx.Fail(w, http.StatusUnauthorized, "invalid_credentials", "неверный email или пароль")
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if auth.VerifyPassword(user.PasswordHash, req.Password) != nil {
+		httpx.Fail(w, http.StatusUnauthorized, "invalid_credentials", "неверный email или пароль")
+		return
+	}
+	s.respondWithTokens(w, http.StatusOK, user)
+}
+
+func (s *Server) refresh(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		RefreshToken string `json:"refresh_token"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	claims, err := s.issuer.Parse(req.RefreshToken, auth.KindRefresh)
+	if err != nil {
+		httpx.Fail(w, http.StatusUnauthorized, "unauthorized", "refresh-токен недействителен")
+		return
+	}
+	user, err := s.store.User(r.Context(), claims.UserID)
+	if err != nil {
+		httpx.Fail(w, http.StatusUnauthorized, "unauthorized", "пользователь не найден")
+		return
+	}
+	s.respondWithTokens(w, http.StatusOK, user)
+}
+
+func (s *Server) telegramLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		InitData string `json:"init_data"`
+	}
+	if !httpx.Decode(w, r, &req) {
+		return
+	}
+	tgUser, err := auth.VerifyTelegramInitData(req.InitData, s.telegramBotToken, s.now())
+	if err != nil {
+		httpx.Fail(w, http.StatusUnauthorized, "invalid_init_data", "подпись Telegram не подтверждена")
+		return
+	}
+
+	ctx := r.Context()
+	user, err := s.store.UserByTelegramID(ctx, tgUser.ID)
+	if errors.Is(err, ErrNotFound) {
+		user, err = s.store.CreateUser(ctx, User{
+			Username:   telegramUsername(tgUser),
+			TelegramID: tgUser.ID,
+			AvatarURL:  tgUser.PhotoURL,
+		})
+	}
+	if err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	s.respondWithTokens(w, http.StatusOK, user)
+}
+
+// telegramUsername подбирает уникальное имя: у Telegram-аккаунта может не быть
+// username, поэтому используется идентификатор.
+func telegramUsername(u auth.TelegramUser) string {
+	if u.Username != "" {
+		return u.Username
+	}
+	return "tg" + strconv.FormatInt(u.ID, 10)
+}
+
+func (s *Server) respondWithTokens(w http.ResponseWriter, status int, user User) {
+	tokens, err := s.issuer.Issue(user.ID)
+	if err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	httpx.JSON(w, status, map[string]any{
+		"access_token":  tokens.AccessToken,
+		"refresh_token": tokens.RefreshToken,
+		"expires_in":    tokens.ExpiresIn,
+		"user":          userResponse(user),
+	})
+}
+
+func (s *Server) currentUser(w http.ResponseWriter, r *http.Request, userID string) {
+	user, err := s.store.User(r.Context(), userID)
+	if errors.Is(err, ErrNotFound) {
+		httpx.Fail(w, http.StatusNotFound, "not_found", "пользователь не найден")
+		return
+	}
+	if err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	httpx.JSON(w, http.StatusOK, userResponse(user))
 }
 
 type createRunRequest struct {
@@ -94,9 +270,10 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request, userID string
 		return
 	}
 
+	ctx := r.Context()
 	// Идемпотентность офлайн-синхронизации: повторная отправка того же
 	// client_run_id возвращает уже созданную пробежку с кодом 200.
-	if existing, err := s.store.RunByClientID(userID, req.ClientRunID); err == nil {
+	if existing, err := s.store.RunByClientID(ctx, userID, req.ClientRunID); err == nil {
 		httpx.JSON(w, http.StatusOK, runResponse(existing))
 		return
 	} else if !errors.Is(err, ErrNotFound) {
@@ -108,7 +285,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request, userID string
 	if source == "" {
 		source = "app_android"
 	}
-	run, err := s.store.CreateRun(Run{
+	run, err := s.store.CreateRun(ctx, Run{
 		UserID:      userID,
 		ClientRunID: req.ClientRunID,
 		Status:      "active",
@@ -180,7 +357,7 @@ func (s *Server) uploadPoints(w http.ResponseWriter, r *http.Request, userID str
 		})
 	}
 
-	accepted, err := s.store.AppendPoints(run.ID, points)
+	accepted, err := s.store.AppendPoints(r.Context(), run.ID, points)
 	if err != nil {
 		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -213,12 +390,7 @@ func (s *Server) finishRun(w http.ResponseWriter, r *http.Request, userID string
 		return
 	}
 
-	stats, err := s.store.Stats(userID)
-	if err != nil {
-		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
-
+	ctx := r.Context()
 	report := tracking.Check(run.Points, tracking.Context{
 		MockLocation:      req.MockLocation,
 		SensorAvailable:   true,
@@ -232,7 +404,7 @@ func (s *Server) finishRun(w http.ResponseWriter, r *http.Request, userID string
 
 	if report.Verdict == tracking.VerdictInvalid {
 		run.Status = "invalid"
-		if err := s.store.UpdateRun(run); err != nil {
+		if err := s.store.FinishRun(ctx, run); err != nil {
 			httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
 			return
 		}
@@ -240,72 +412,137 @@ func (s *Server) finishRun(w http.ResponseWriter, r *http.Request, userID string
 		return
 	}
 
-	track := tracking.Preprocess(report.AcceptedPoints, 3)
 	metrics := tracking.Compute(report.AcceptedPoints)
 	run.DistanceM = metrics.DistanceM
 	run.DurationS = metrics.DurationS
 	run.AvgPaceSPerKM = metrics.AvgPaceSPerKM
+	run.MaxSpeedMPS = metrics.MaxSpeedMPS
+	run.ElevationGainM = metrics.ElevationGainM
+	run.AvgHeartRate = metrics.AvgHeartRate
+	run.AvgCadence = metrics.AvgCadence
 	run.Status = "finished"
 
+	limitReached := false
 	// Подозрительные пробежки не приносят территорий до проверки.
 	if report.Verdict == tracking.VerdictClean {
-		if err := s.applyTerritories(userID, run.ID, track, &run, &stats); err != nil {
+		track := tracking.Preprocess(report.AcceptedPoints, 3)
+		reached, err := s.applyTerritories(ctx, userID, &run, track)
+		if err != nil {
+			httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+			return
+		}
+		limitReached = reached
+	}
+
+	if err := s.store.FinishRun(ctx, run); err != nil {
+		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	if run.CapturedAreaM2 > 0 {
+		if err := s.store.AddCapturedArea(ctx, userID, run.CapturedAreaM2); err != nil {
 			httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
 			return
 		}
 	}
 
-	if err := s.store.UpdateRun(run); err != nil {
-		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
-		return
+	resp := runResponse(run)
+	if limitReached {
+		resp["capture_limit_reached"] = true
 	}
-	stats.RunsLast7Day++
-	if err := s.store.SaveStats(stats); err != nil {
-		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusAccepted, runResponse(run))
+	httpx.JSON(w, http.StatusAccepted, resp)
 }
 
-func (s *Server) applyTerritories(userID, runID string, track []geo.Point, run *Run, stats *UserStats) error {
-	nearby, err := s.store.TerritoriesInBBox(bboxOfTrack(track))
+// applyTerritories сохраняет результат обработки пробежки. Возвращает признак
+// того, что часть петель не зачлась из-за суточного лимита free-тарифа.
+func (s *Server) applyTerritories(ctx context.Context, userID string, run *Run, track []geo.Point) (bool, error) {
+	nearby, err := s.store.TerritoriesInBBox(ctx, bboxOfTrack(track))
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	now := s.now()
 	res := s.processor.Process(userID, track, nearby, now)
 	expiresAt := s.processor.ExpiresAt(now)
 
+	user, err := s.store.User(ctx, userID)
+	if err != nil {
+		return false, err
+	}
+	remaining, err := s.remainingCaptures(ctx, user, now)
+	if err != nil {
+		return false, err
+	}
+
+	limitReached := false
+	for _, rc := range res.Recaptures {
+		if remaining <= 0 {
+			limitReached = true
+			break
+		}
+		if err := s.store.ReplaceOwner(ctx, rc.TerritoryID, userID, now, expiresAt); err != nil {
+			return false, err
+		}
+		if err := s.store.RecordCapture(ctx, Capture{
+			TerritoryID:         rc.TerritoryID,
+			FromUserID:          rc.PreviousOwnerID,
+			ToUserID:            userID,
+			RunID:               run.ID,
+			PerimeterCoveredPct: rc.PerimeterCoveredPct,
+			CapturedAt:          now,
+		}); err != nil {
+			return false, err
+		}
+		run.CapturedAreaM2 += rc.AreaM2
+		remaining--
+	}
+
 	for _, c := range res.NewCaptures {
-		if err := s.store.SaveTerritory(territory.Territory{
+		if remaining <= 0 {
+			limitReached = true
+			break
+		}
+		id, err := s.store.SaveTerritory(ctx, territory.Territory{
 			OwnerID:    userID,
 			Polygon:    c.Polygon,
 			AreaM2:     c.AreaM2,
 			CapturedAt: now,
 			ExpiresAt:  expiresAt,
+		})
+		if err != nil {
+			return false, err
+		}
+		if err := s.store.RecordCapture(ctx, Capture{
+			TerritoryID: id,
+			ToUserID:    userID,
+			RunID:       run.ID,
+			CapturedAt:  now,
 		}); err != nil {
-			return err
+			return false, err
 		}
-	}
-	for _, rc := range res.Recaptures {
-		if err := s.store.ReplaceOwner(rc.TerritoryID, userID, now, expiresAt); err != nil {
-			return err
-		}
-	}
-	for _, id := range res.Refreshed {
-		if err := s.store.ExtendTerritory(id, expiresAt); err != nil {
-			return err
-		}
+		run.CapturedAreaM2 += c.AreaM2
+		remaining--
 	}
 
-	run.CapturedAreaM2 = res.TotalAreaM2
-	stats.TotalAreaM2 += res.TotalAreaM2
-	stats.UserID = userID
-	if stats.Username == "" {
-		stats.Username = userID
+	// Продление своих территорий не расходует лимит.
+	for _, id := range res.Refreshed {
+		if err := s.store.ExtendTerritory(ctx, id, expiresAt); err != nil {
+			return false, err
+		}
 	}
-	return nil
+	return limitReached, nil
+}
+
+// remainingCaptures считает остаток суточного лимита захватов. Pro-подписка
+// лимита не имеет.
+func (s *Server) remainingCaptures(ctx context.Context, user User, now time.Time) (int, error) {
+	if user.IsPro {
+		return int(^uint(0) >> 1), nil
+	}
+	used, err := s.store.CapturesSince(ctx, user.ID, now.Add(-24*time.Hour))
+	if err != nil {
+		return 0, err
+	}
+	return s.freeDailyCaptures - used, nil
 }
 
 func (s *Server) listTerritories(w http.ResponseWriter, r *http.Request, _ string) {
@@ -314,7 +551,7 @@ func (s *Server) listTerritories(w http.ResponseWriter, r *http.Request, _ strin
 		httpx.Fail(w, http.StatusBadRequest, "validation_failed", err.Error())
 		return
 	}
-	items, err := s.store.TerritoriesInBBox(bbox)
+	items, err := s.store.TerritoriesInBBox(r.Context(), bbox)
 	if err != nil {
 		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
 		return
@@ -350,39 +587,24 @@ func (s *Server) leaderboard(w http.ResponseWriter, r *http.Request, _ string) {
 		limit = parsed
 	}
 
-	entries, err := s.store.Leaderboard(limit)
+	entries, err := s.store.Leaderboard(r.Context(), limit)
 	if err != nil {
 		httpx.Fail(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
 	items := make([]map[string]any, 0, len(entries))
 	for i, e := range entries {
-		score := territory.Score(territory.Stats{
-			TotalAreaM2:  e.TotalAreaM2,
-			DuelWins:     e.DuelWins,
-			RunsLast7Day: e.RunsLast7Day,
-		})
-		rank := territory.RankFor(score)
 		items = append(items, map[string]any{
 			"place": i + 1,
-			"user": map[string]any{
-				"id":            e.UserID,
-				"username":      e.Username,
-				"total_area_m2": e.TotalAreaM2,
-				"rank": map[string]any{
-					"level":        rank.Level,
-					"name":         rank.Name,
-					"progress_pct": rank.ProgressPct,
-				},
-			},
-			"score": score,
+			"user":  userResponse(e),
+			"score": ScoreOf(e),
 		})
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": nil})
 }
 
 func (s *Server) ownedRun(w http.ResponseWriter, r *http.Request, userID string) (Run, bool) {
-	run, err := s.store.Run(r.PathValue("runId"))
+	run, err := s.store.Run(r.Context(), r.PathValue("runId"))
 	if errors.Is(err, ErrNotFound) || (err == nil && run.UserID != userID) {
 		httpx.Fail(w, http.StatusNotFound, "not_found", "пробежка не найдена")
 		return Run{}, false
@@ -392,6 +614,29 @@ func (s *Server) ownedRun(w http.ResponseWriter, r *http.Request, userID string)
 		return Run{}, false
 	}
 	return run, true
+}
+
+func userResponse(user User) map[string]any {
+	rank := territory.RankFor(ScoreOf(user))
+	resp := map[string]any{
+		"id":            user.ID,
+		"username":      user.Username,
+		"total_area_m2": user.TotalAreaM2,
+		"duel_wins":     user.DuelWins,
+		"is_pro":        user.IsPro,
+		"rank": map[string]any{
+			"level":        rank.Level,
+			"name":         rank.Name,
+			"progress_pct": rank.ProgressPct,
+		},
+	}
+	if user.Email != "" {
+		resp["email"] = user.Email
+	}
+	if user.AvatarURL != "" {
+		resp["avatar_url"] = user.AvatarURL
+	}
+	return resp
 }
 
 func runResponse(run Run) map[string]any {
