@@ -1,0 +1,7 @@
+DROP TABLE IF EXISTS territory_captures;
+DROP TABLE IF EXISTS territories;
+DROP TABLE IF EXISTS run_points;
+DROP TABLE IF EXISTS runs;
+DROP TABLE IF EXISTS devices;
+DROP TABLE IF EXISTS oauth_accounts;
+DROP TABLE IF EXISTS users;
